@@ -9,7 +9,11 @@ from dataclasses import dataclass, field
 from typing import List
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+# override=False: fill in anything not already set in the environment, but
+# never clobber vars a caller (e.g. demo-setup's per-company subprocess env)
+# explicitly set. override=True previously let a stale .env value silently
+# replace the real per-invocation START_URLS/MAX_DEPTH/HEADLESS.
+load_dotenv(override=False)
 
 
 @dataclass
@@ -19,7 +23,13 @@ class CrawlerConfig:
     # Crawling parameters
     start_urls: List[str] = field(default_factory=list)
     max_depth: int = 3
-    batch_size: int = 10
+    # Hard ceiling on pages visited by the deep crawl. max_depth alone is not a
+    # bound — depth 1 on a site with a 400-link footer is a 400-page crawl.
+    max_pages: int = 100
+    # Concurrent subpage fetches within one shared browser (all batches reuse
+    # the same AsyncWebCrawler). Bottleneck per page is mostly LLM/network
+    # wait, not local CPU, so this can run higher than it looks.
+    batch_size: int = 15
     include_external: bool = False
 
     # Content filtering
@@ -35,6 +45,10 @@ class CrawlerConfig:
     # Extra wait (seconds) on the first/root fetch so JS anti-bot challenges
     # (e.g. SiteGround's "Robot Challenge Screen") can resolve and reload.
     challenge_wait: int = 12
+    # Wait (seconds) on subsequent pages in the shallow demo scrape. The anti-bot
+    # challenge only fires on first load, and these are fetched concurrently, so
+    # they need far less than the root.
+    subpage_wait: int = 1
 
     # Infinite scroll configuration
     enable_infinite_scroll: bool = True
@@ -72,6 +86,9 @@ class CrawlerConfig:
     """
     chunk_token_threshold: int = 400
     overlap_rate: float = 0.2
+    # Per-request ceiling (seconds) on the content-filter LLM call. Passed
+    # through to litellm.completion via LLMContentFilter's extra_args.
+    llm_timeout: int = 30
 
     # Chunking parameters
     embedding_model_name: str = "text-embedding-3-small"
@@ -80,7 +97,9 @@ class CrawlerConfig:
     # Summarization parameters
     summary_model_name: str = "gpt-5.4-mini"
     summary_temperature: float = 0.3
-    summary_max_workers: int = 10
+    # gpt-4.1-nano, I/O-bound. At depth 1 x 100 pages this is ~500 calls, and
+    # 10-wide made summarization the second-biggest chunk of wall clock.
+    summary_max_workers: int = 24
 
     # Vector DB parameters
     chunk_id_prefix: str = "web_crawl"
@@ -103,7 +122,31 @@ class CrawlerConfig:
     magic: bool = True
     simulate_user: bool = True
     override_navigator: bool = True
-    user_agent: str = "UntapAI-Crawler"
+    # A SINGLE fixed User-Agent for the whole session. With magic=True crawl4ai
+    # otherwise generates a NEW random UA on every request, which breaks anti-bot
+    # clearance cookies (SiteGround binds clearance to the UA) and causes
+    # intermittent 403s. Keep it consistent. Override per-environment via
+    # USER_AGENT env (e.g. a Linux Chrome UA on a Linux server).
+    user_agent: str = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+    )
+    # Outbound proxy. The browser fingerprint is already heavily disguised
+    # (magic / simulate_user / override_navigator / real UA), so the remaining
+    # tell is IP reputation: crawling from a datacenter IP (e.g. Render) gets
+    # flagged by WooCommerce/WAF bot walls no matter how convincing the browser
+    # looks. Point PROXY_SERVER at a residential/rotating proxy to crawl from a
+    # real-looking IP. Empty (default) = direct connection, no proxy.
+    proxy_server: str = ""
+    proxy_username: str = ""
+    proxy_password: str = ""
+    # Block image/media/font network requests during the deep crawl. The RAG
+    # index only needs text, and rendered product pages pull megabytes of
+    # images — the dominant cost on a per-GB residential proxy. Blocking them
+    # at the network level cuts bandwidth ~5-10x. (Only the deep crawl; the
+    # shallow brand scrape needs images for logo detection, so it never sets
+    # this.) Disable via BLOCK_MEDIA=false if a site hides text behind media.
+    block_media: bool = True
 
     # Output directories
     output_dir: str = "cleaned_output"
@@ -123,6 +166,12 @@ class CrawlerConfig:
         # Process numeric values
         if "MAX_DEPTH" in os.environ:
             config.max_depth = int(os.environ["MAX_DEPTH"])
+
+        if "MAX_PAGES" in os.environ:
+            config.max_pages = int(os.environ["MAX_PAGES"])
+
+        if "SUBPAGE_WAIT" in os.environ:
+            config.subpage_wait = int(os.environ["SUBPAGE_WAIT"])
 
         if "BATCH_SIZE" in os.environ:
             config.batch_size = int(os.environ["BATCH_SIZE"])
@@ -227,6 +276,9 @@ class CrawlerConfig:
         if "LLM_INSTRUCTION" in os.environ:
             config.llm_instruction = os.environ["LLM_INSTRUCTION"]
 
+        if "LLM_TIMEOUT" in os.environ:
+            config.llm_timeout = int(os.environ["LLM_TIMEOUT"])
+
         if "EXCLUDE_HIDDEN_ELEMENTS" in os.environ:
             config.exclude_hidden_elements = os.environ[
                 "EXCLUDE_HIDDEN_ELEMENTS"
@@ -261,6 +313,22 @@ class CrawlerConfig:
 
         if "USER_AGENT" in os.environ:
             config.user_agent = os.environ["USER_AGENT"]
+
+        if "PROXY_SERVER" in os.environ:
+            config.proxy_server = os.environ["PROXY_SERVER"]
+
+        if "PROXY_USERNAME" in os.environ:
+            config.proxy_username = os.environ["PROXY_USERNAME"]
+
+        if "PROXY_PASSWORD" in os.environ:
+            config.proxy_password = os.environ["PROXY_PASSWORD"]
+
+        if "BLOCK_MEDIA" in os.environ:
+            config.block_media = os.environ["BLOCK_MEDIA"].lower() in [
+                "true",
+                "1",
+                "yes",
+            ]
 
         if "HEADLESS" in os.environ:
             config.headless = os.environ["HEADLESS"].lower() in ["true", "1", "yes"]
