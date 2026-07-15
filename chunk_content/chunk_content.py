@@ -4,26 +4,36 @@ from chunk_content.chunk_utils import character_chunk_documents
 from langchain_core.documents import Document
 
 
+# The product's own code is a labelled field, rendered as "F-Code: F003443"
+# (note the hyphen). Every product page ALSO embeds a related-products grid
+# whose entries are labelled "FCODE: Fxxxxxx" (no hyphen). Matching the first
+# bare "f\d{5,7}" grabbed whichever code appeared first in the DOM — usually a
+# neighbour's from that grid, not the page's own product — so anchor strictly on
+# the hyphenated "F-Code" label, which only the real product field ever uses.
+_F_CODE_FIELD_RE = re.compile(r"F-Code[:\s]\s*([fF]\d{5,7})", re.IGNORECASE)
+
+
 def extract_f_code_from_page(text: str) -> str:
     """
-    Extract f-code from page text using regex.
-    F-codes are defined as the letter 'f' followed by 5-7 digits.
+    Extract the page's own product f-code from its "F-Code:" field.
+
+    F-codes are the letter 'f' followed by 5-7 digits. Only the value attached
+    to the product's "F-Code" label is returned; the "FCODE" entries in the
+    related-products grid are deliberately ignored. Returns None when the page
+    has no product F-Code field (e.g. a category page, or a page whose product
+    detail did not render) — better no code than a neighbour's.
 
     Args:
-        text: The text to search for f-codes
+        text: The text to search for the product f-code
 
     Returns:
-        Single f-code found in the text, or None if not found
+        The product's f-code (lowercased), or None if not present
     """
     if not text:
         return None
 
-    # Regex pattern: f followed by 5-7 digits (case insensitive)
-    pattern = r"[fF]\d{5,7}"
-    match = re.search(pattern, text)
-
-    # Return the first f-code found, converted to lowercase for consistency
-    return match.group(0).lower() if match else None
+    match = _F_CODE_FIELD_RE.search(text)
+    return match.group(1).lower() if match else None
 
 
 def chunk_content(crawl_results, config=None):
